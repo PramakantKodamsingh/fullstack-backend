@@ -1,0 +1,83 @@
+# Local development with Docker.
+#   docker compose up -d                      → Postgres only (run the backend with `pnpm start:dev`)
+#   docker compose --profile dev up           → Postgres + backend with auto-reload, all in Docker
+#   docker compose --profile prod up --build  → Postgres + the production image (what gets deployed)
+#   docker compose down                       → stop everything (data is kept; add -v to delete it)
+
+name: fullstack
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: root
+      POSTGRES_DB: fullstack_dev
+    ports:
+      - "${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Your code is mounted into the container and restarts on every save, like `pnpm start:dev`
+  backend-dev:
+    profiles: [dev]
+    image: node:20-slim
+    working_dir: /app
+    # openssl: needed by Prisma. procps: provides `ps`, which Nest's watch mode uses to stop the old process on reload
+    command: >
+      sh -c "apt-get update -qq && apt-get install -y -qq openssl procps > /dev/null
+      && corepack enable
+      && pnpm install --frozen-lockfile
+      && pnpm exec prisma generate
+      && pnpm exec prisma migrate deploy
+      && pnpm start:dev"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql://postgres:root@postgres:5432/fullstack_dev?schema=public
+      PORT: 3001
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: 0
+      # Keep pnpm's download cache in the pnpm-store volume, not in your project folder
+      npm_config_store_dir: /pnpm-store
+      # File changes made on Windows don't always notify the container, so check for them regularly
+      TSC_WATCHFILE: DynamicPriorityPolling
+      TSC_WATCHDIRECTORY: DynamicPriorityPolling
+    ports:
+      - "${BACKEND_DEV_PORT:-3001}:3001"
+    volumes:
+      - .:/app
+      # Kept inside the container so they don't clash with the Windows versions in your folder
+      - /app/node_modules
+      - /app/src/generated
+      # pnpm's download cache, so the container doesn't re-download every package after recreating it
+      - pnpm-store:/pnpm-store
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # The production image built from the Dockerfile
+  backend:
+    profiles: [prod]
+    build: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql://postgres:root@postgres:5432/fullstack_dev?schema=public
+      PORT: 3006
+      PUBLIC_API_URL: http://localhost:${BACKEND_PORT:-3006}
+    ports:
+      - "${BACKEND_PORT:-3006}:3006"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  pnpm-store:
